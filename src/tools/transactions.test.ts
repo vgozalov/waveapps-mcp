@@ -202,6 +202,15 @@ describe('transaction tools', () => {
     });
   });
 
+  it('clears the tax on a line when asked', async () => {
+    const { stub, mock } = setup();
+    mock.gql.execute.mockResolvedValueOnce({ business: { id: BUSINESS_GLOBAL_ID, transaction: RAW_TX } });
+    mock.gql.execute.mockResolvedValueOnce(ACCOUNTS);
+    mock.gql.execute.mockResolvedValueOnce({ transactionPatch: { didSucceed: true, transaction: RAW_TX } });
+    await stub.invoke('wave_update_transaction', { transactionId: 'TX1', lines: [{ categoryAccountId: 401, amount: '27' }, { categoryAccountId: 501, amount: '2', itemType: 'DEBIT', clearTax: true }] });
+    expect(mock.gql.execute.mock.calls[2]![0].variables.input.lineItems[1]).toEqual({ category: { type: 'ACCOUNT_ID', accountId: OFFICE }, amount: '2.00', itemType: 'DEBIT', taxLiabilities: [] });
+  });
+
   it('refuses a split edit that does not net to the transaction amount, before writing', async () => {
     const { stub, mock } = setup();
     mock.gql.execute.mockResolvedValueOnce({ business: { id: BUSINESS_GLOBAL_ID, transaction: RAW_TX } });

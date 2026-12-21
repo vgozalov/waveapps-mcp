@@ -29,6 +29,7 @@ const SplitLine = z.object({
     accountId: AccountRef.describe('The sales tax liability account (e.g. "Sales Tax"): an account `relayId` from a transaction line, or an integer id.'),
     amount: Amount.describe('Tax collected inside this line; `amount` stays the gross, tax-inclusive figure.'),
   }).optional().describe('Sales tax collected on this line (taxAction COLLECTION), as Wave\'s own split screen records it.'),
+  clearTax: z.literal(true).optional().describe('Removes any sales tax already on this line (e.g. a tax wrongly attached to a fee line). Wave keeps a line\'s existing tax on an edit unless told to clear it.'),
 });
 type SplitLineInput = z.infer<typeof SplitLine>;
 
@@ -115,6 +116,8 @@ export function registerTransactionTools(server: McpServer, client: WaveClient):
       };
       if (l.description) item['description'] = l.description;
       if (l.tagIds !== undefined) item['tagIds'] = l.tagIds;
+      if (l.clearTax && l.salesTax !== undefined) throw new Error('Give `salesTax` or `clearTax` on a line, not both.');
+      if (l.clearTax) item['taxLiabilities'] = [];
       if (l.salesTax !== undefined) {
         if (cents(l.salesTax.amount) >= cents(l.amount)) throw new Error('A line\'s sales tax must be less than its gross amount.');
         item['taxAction'] = 'COLLECTION';

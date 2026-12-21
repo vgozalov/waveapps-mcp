@@ -13,10 +13,12 @@ describe('registerAllTools', () => {
       'wave_approve_estimate',
       'wave_approve_invoice',
       'wave_convert_estimate_to_invoice',
+      'wave_create_account',
       'wave_create_customer',
       'wave_create_customer_statement',
       'wave_create_estimate',
       'wave_create_invoice',
+      'wave_create_journal_entry',
       'wave_create_product',
       'wave_create_tag',
       'wave_create_transaction',
@@ -68,7 +70,7 @@ describe('registerAllTools', () => {
       'wave_update_product',
       'wave_update_transaction',
     ]);
-    expect(names).toHaveLength(58);
+    expect(names).toHaveLength(60);
   });
 
   it('registers only the tools that read, in read-only mode', () => {

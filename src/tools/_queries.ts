@@ -574,6 +574,14 @@ const TRANSACTION_FIELDS = `id
           id
           name
         }
+        taxAction
+        taxSummary {
+          totalTaxAmount
+          taxLiabilities {
+            accountId
+            amount
+          }
+        }
       }`;
 
 export const LIST_TRANSACTIONS_QUERY = `query ListTransactions($businessId: ID!, $first: Int, $after: String, $filters: TransactionFilter, $sort: [TransactionSort!]) {

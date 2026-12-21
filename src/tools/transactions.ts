@@ -12,7 +12,33 @@ const IsoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const Amount = z.string().regex(/^\d+(\.\d{1,2})?$/).describe('Positive decimal string, e.g. "125.00".');
 const TransactionSort = z.enum(['DATE_DESC', 'DATE_ASC', 'DATE_CREATED_DESC', 'DATE_CREATED_ASC']);
 const transactionId = z.string().min(1).describe('Relay `id` from wave_list_transactions.');
-const AccountRef = z.union([z.number().int().positive(), z.string().min(1)]);
+/** Integer id from wave_list_accounts or a Relay id. MCP clients often send numbers as strings, so all-digit strings become integers. */
+export const AccountRef = z.preprocess(
+  (v) => (typeof v === 'string' && /^\d+$/.test(v.trim()) ? Number(v.trim()) : v),
+  z.union([z.number().int().positive(), z.string().min(1)]),
+);
+const ItemType = z.enum(['DEBIT', 'CREDIT']);
+const SplitLine = z.object({
+  categoryAccountId: AccountRef.describe('Income, expense or other account for this line: an integer id, or an account `relayId`.'),
+  amount: Amount,
+  itemType: ItemType.optional().describe("Leave out for the usual side (CREDIT on a deposit, DEBIT on a withdrawal). Give the other side for a line that goes against the flow, e.g. 'POS Fees - Square' as DEBIT on a Square deposit."),
+  description: z.string().optional(),
+  customerId: z.number().int().positive().optional().describe('Integer `internalId` from wave_list_customers.'),
+  tagIds: z.array(z.string()).optional().describe('Tag `id`s from wave_list_tags.'),
+  salesTax: z.object({
+    accountId: AccountRef.describe('The sales tax liability account (e.g. "Sales Tax"): an account `relayId` from a transaction line, or an integer id.'),
+    amount: Amount.describe('Tax collected inside this line; `amount` stays the gross, tax-inclusive figure.'),
+  }).optional().describe('Sales tax collected on this line (taxAction COLLECTION), as Wave\'s own split screen records it.'),
+});
+type SplitLineInput = z.infer<typeof SplitLine>;
+
+const cents = (a: string): number => Math.round(Number(a) * 100);
+const fromCents = (c: number): string => (c / 100).toFixed(2);
+
+/** The bank-side total a set of lines nets to, in cents; usual-side lines add, opposite-side lines subtract. */
+export function splitNetCents(lines: ReadonlyArray<{ amount: string; itemType: 'DEBIT' | 'CREDIT' }>, usual: 'DEBIT' | 'CREDIT'): number {
+  return lines.reduce((sum, l) => sum + (l.itemType === usual ? cents(l.amount) : -cents(l.amount)), 0);
+}
 const sequence = z.number().int().min(0).optional().describe("The transaction's current `sequence`; read automatically when left out.");
 
 interface Payload {
@@ -67,6 +93,37 @@ export function registerTransactionTools(server: McpServer, client: WaveClient):
   };
   const customerRelay = (businessId: string | undefined, customerId: number | undefined): Record<string, string> =>
     customerId === undefined ? {} : { customerId: toCompositeGlobalId(client.businessId(businessId), 'Customer', customerId) };
+  /** Turns split-line input into Wave line items (orders from `firstOrder`), checking they net to the bank-side amount. */
+  const buildSplitLines = (
+    businessId: string | undefined,
+    lines: ReadonlyArray<SplitLineInput>,
+    usual: 'DEBIT' | 'CREDIT',
+    firstOrder: number | null,
+    ids: Map<number | string, string>,
+  ): { lineItems: Array<Record<string, unknown>>; netCents: number } => {
+    if (lines.length === 0) throw new Error('`lines` needs at least one line.');
+    const typed = lines.map((l) => ({ ...l, itemType: l.itemType ?? usual }));
+    const netCents = splitNetCents(typed, usual);
+    if (netCents <= 0) throw new Error('The lines net to zero or less on the usual side; check each line\'s itemType.');
+    const lineItems = typed.map((l, i) => {
+      const item: Record<string, unknown> = {
+        ...(firstOrder === null ? {} : { order: firstOrder + i }),
+        category: { type: 'ACCOUNT_ID', accountId: ids.get(l.categoryAccountId) },
+        amount: fromCents(cents(l.amount)),
+        itemType: l.itemType,
+        ...customerRelay(businessId, l.customerId),
+      };
+      if (l.description) item['description'] = l.description;
+      if (l.tagIds !== undefined) item['tagIds'] = l.tagIds;
+      if (l.salesTax !== undefined) {
+        if (cents(l.salesTax.amount) >= cents(l.amount)) throw new Error('A line\'s sales tax must be less than its gross amount.');
+        item['taxAction'] = 'COLLECTION';
+        item['taxLiabilities'] = [{ accountId: ids.get(l.salesTax.accountId), amount: fromCents(cents(l.salesTax.amount)) }];
+      }
+      return item;
+    });
+    return { lineItems, netCents };
+  };
 
   server.registerTool(
     'wave_list_transactions',
@@ -121,7 +178,7 @@ export function registerTransactionTools(server: McpServer, client: WaveClient):
     {
       title: 'Record a Wave transaction',
       description:
-        "Records money in (deposit) or out (withdrawal) of a bank, cash or credit-card account, categorised to one income or expense account. `accountId` and `categoryAccountId` are integer ids from wave_list_accounts (`is_payment: true` accounts for `accountId`). Sales tax isn't supported here; record taxable sales as invoices.",
+        "Records money in (deposit) or out (withdrawal) of a bank, cash or credit-card account, categorised to one account (`categoryAccountId`) or split across several (`lines`; give one or the other). Split lines must net to `amount`: e.g. a Square deposit of 95.00 is Sales 100.00 plus 'POS Fees - Square' 5.00 with itemType DEBIT. `accountId` and category ids are integer ids from wave_list_accounts (`is_payment: true` accounts for `accountId`) or account `relayId`s. Sales tax isn't supported here; record taxable sales as invoices.",
       inputSchema: {
         businessId: z.uuid().optional(),
         date: IsoDate,
@@ -129,29 +186,39 @@ export function registerTransactionTools(server: McpServer, client: WaveClient):
         amount: Amount,
         direction: z.enum(['deposit', 'withdrawal']),
         accountId: AccountRef.describe('Bank, cash or credit-card account the money moved through: an integer id, or an account `relayId`.'),
-        categoryAccountId: AccountRef.describe('Income or expense account to categorise it to: an integer id, or an account `relayId`.'),
+        categoryAccountId: AccountRef.optional().describe('Income or expense account to categorise it to: an integer id, or an account `relayId`. Leave out when giving `lines`.'),
+        lines: z.array(SplitLine).min(1).optional().describe('Split across several accounts instead of one `categoryAccountId`.'),
         notes: z.string().optional(),
-        customerId: z.number().int().positive().optional().describe('Integer `internalId` from wave_list_customers, for income from a customer.'),
-        tagIds: z.array(z.string()).optional().describe('Tag `id`s from wave_list_tags.'),
+        customerId: z.number().int().positive().optional().describe('Integer `internalId` from wave_list_customers, for income from a customer (single-category only; put it on a line when splitting).'),
+        tagIds: z.array(z.string()).optional().describe('Tag `id`s from wave_list_tags (single-category only; put them on a line when splitting).'),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     async (args) => {
-      const ids = await accountRelayIds(args.businessId, [args.accountId, args.categoryAccountId]);
+      if ((args.categoryAccountId === undefined) === (args.lines === undefined)) throw new Error('Give either `categoryAccountId` or `lines`, not both and not neither.');
       const types = ITEM_TYPES[args.direction];
-      const line: Record<string, unknown> = {
-        category: { type: 'ACCOUNT_ID', accountId: ids.get(args.categoryAccountId) },
-        amount: args.amount,
-        itemType: types.category,
-        ...customerRelay(args.businessId, args.customerId),
-      };
-      if (args.tagIds !== undefined) line['tagIds'] = args.tagIds;
+      const ids = await accountRelayIds(args.businessId, [args.accountId, ...(args.lines?.flatMap((l) => [l.categoryAccountId, ...(l.salesTax ? [l.salesTax.accountId] : [])]) ?? [args.categoryAccountId!])]);
+      let lineItems: Array<Record<string, unknown>>;
+      if (args.lines !== undefined) {
+        const split = buildSplitLines(args.businessId, args.lines, types.category, null, ids);
+        if (split.netCents !== cents(args.amount)) throw new Error(`The lines net to ${fromCents(split.netCents)}, not the transaction amount ${fromCents(cents(args.amount))}.`);
+        lineItems = split.lineItems;
+      } else {
+        const line: Record<string, unknown> = {
+          category: { type: 'ACCOUNT_ID', accountId: ids.get(args.categoryAccountId!) },
+          amount: args.amount,
+          itemType: types.category,
+          ...customerRelay(args.businessId, args.customerId),
+        };
+        if (args.tagIds !== undefined) line['tagIds'] = args.tagIds;
+        lineItems = [line];
+      }
       const input: Record<string, unknown> = {
         businessId: client.businessGlobalId(args.businessId),
         date: args.date,
         description: args.description,
         anchorLineItem: { category: { type: 'ACCOUNT_ID', accountId: ids.get(args.accountId) }, amount: args.amount, itemType: types.anchor },
-        lineItems: [line],
+        lineItems,
       };
       if (args.notes !== undefined) input['notes'] = args.notes;
       const data = await client.gql.execute<{ transactionCreate: Payload }>({ operationName: 'CreateTransaction', query: CREATE_TRANSACTION_MUTATION, variables: { input } });
@@ -164,7 +231,7 @@ export function registerTransactionTools(server: McpServer, client: WaveClient):
     {
       title: 'Update a Wave transaction',
       description:
-        "Changes a transaction's date, description or notes, and for a single-category transaction its amount, category, customer or tags. Fields left out stay as they are. The tool reads the current `sequence` itself.",
+        "Changes a transaction's date, description or notes, and for a single-category transaction its amount, category, customer or tags. To split it, or to edit an existing split, pass `lines`: the complete new list of category lines (Wave deletes any current line left out). Split lines must net to the transaction amount (or to `amount` when changing it). Sales tax on existing lines is not carried over when `lines` replaces them. Fields left out stay as they are. Changes the verification status only through `verificationStatus`, which is for an explicit user request. The tool reads the current `sequence` itself.",
       inputSchema: {
         businessId: z.uuid().optional(),
         transactionId,
@@ -176,14 +243,71 @@ export function registerTransactionTools(server: McpServer, client: WaveClient):
         categoryAccountId: AccountRef.optional().describe('Integer id from wave_list_accounts, or an account `relayId`.'),
         customerId: z.number().int().positive().optional(),
         tagIds: z.array(z.string()).optional().describe('Replaces the tags; [] removes them all.'),
+        lines: z.array(SplitLine).min(1).optional().describe('Replaces all category lines (split). Not with categoryAccountId, customerId or tagIds. On a journal entry (no bank-side line) give every line an itemType; debits must equal credits.'),
+        verificationStatus: z.enum(['VERIFIED', 'NOT_VERIFIED']).optional().describe('Marks the transaction verified or not. Set it only when the user has explicitly asked to verify (or unverify) this transaction.'),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     async (args) => {
+      if (args.lines !== undefined) {
+        if (args.categoryAccountId !== undefined || args.customerId !== undefined || args.tagIds !== undefined) {
+          throw new Error('Give `lines` on its own; put the category, customer and tags on each line.');
+        }
+        const current = await readTransaction(args.businessId, args.transactionId);
+        if (!current.account) {
+          // Journal entry: no anchor, every line typed, debits equal credits.
+          if (args.amount !== undefined) throw new Error('A journal entry has no bank-side amount; change the line amounts instead.');
+          if (args.lines.some((l) => l.itemType === undefined)) throw new Error('On a journal entry every line needs an itemType (DEBIT or CREDIT).');
+          const debits = args.lines.filter((l) => l.itemType === 'DEBIT').reduce((t, l) => t + cents(l.amount), 0);
+          const credits = args.lines.filter((l) => l.itemType === 'CREDIT').reduce((t, l) => t + cents(l.amount), 0);
+          if (debits !== credits || debits === 0) throw new Error(`Debits (${fromCents(debits)}) must equal credits (${fromCents(credits)}) and not be zero.`);
+          const jids = await accountRelayIds(args.businessId, args.lines.map((l) => l.categoryAccountId));
+          const jorders = current.lineOrders.filter((o): o is number => o !== null).sort((a, b) => a - b);
+          const lineItems = args.lines.map((l, i) => {
+            const item: Record<string, unknown> = {
+              ...(i < jorders.length ? { order: jorders[i] } : {}),
+              category: { type: 'ACCOUNT_ID', accountId: jids.get(l.categoryAccountId) },
+              amount: fromCents(cents(l.amount)),
+              itemType: l.itemType,
+              ...customerRelay(args.businessId, l.customerId),
+            };
+            if (l.description) item['description'] = l.description;
+            if (l.tagIds !== undefined) item['tagIds'] = l.tagIds;
+            return item;
+          });
+          const jinput: Record<string, unknown> = { id: args.transactionId, sequence: args.sequence ?? current.sequence, lineItems };
+          if (args.date !== undefined) jinput['date'] = args.date;
+          if (args.description !== undefined) jinput['description'] = args.description;
+          if (args.notes !== undefined) jinput['notes'] = args.notes;
+          if (args.verificationStatus !== undefined) jinput['verificationStatus'] = args.verificationStatus;
+          const jdata = await client.gql.execute<{ transactionPatch: Payload }>({ operationName: 'PatchTransaction', query: PATCH_TRANSACTION_MUTATION, variables: { input: jinput } });
+          return jsonResult({ transaction: shapeTransaction(requireDidSucceed('PatchTransaction', jdata.transactionPatch).transaction) });
+        }
+        const anchorType = current.direction === 'WITHDRAWAL' ? 'CREDIT' : 'DEBIT';
+        const usual = anchorType === 'DEBIT' ? 'CREDIT' : 'DEBIT';
+        const ids = await accountRelayIds(args.businessId, args.lines.flatMap((l) => [l.categoryAccountId, ...(l.salesTax ? [l.salesTax.accountId] : [])]));
+        const split = buildSplitLines(args.businessId, args.lines, usual, null, ids);
+        const target = cents(args.amount ?? String(current.amount ?? '0'));
+        if (split.netCents !== target) throw new Error(`The lines net to ${fromCents(split.netCents)}, not the transaction amount ${fromCents(target)}.`);
+        // Wave identifies existing lines by order (the anchor is 0); reuse the current ones, send extra lines without one.
+        const orders = current.lineOrders.filter((o): o is number => o !== null).sort((a, b) => a - b);
+        split.lineItems.forEach((item, i) => { if (i < orders.length) item['order'] = orders[i]; });
+        const input: Record<string, unknown> = { id: args.transactionId, sequence: args.sequence ?? current.sequence, lineItems: split.lineItems };
+        if (args.date !== undefined) input['date'] = args.date;
+        if (args.description !== undefined) input['description'] = args.description;
+        if (args.notes !== undefined) input['notes'] = args.notes;
+        if (args.verificationStatus !== undefined) input['verificationStatus'] = args.verificationStatus;
+        if (args.amount !== undefined) {
+          input['anchorLineItem'] = { order: current.anchorOrder ?? 0, category: { type: 'ACCOUNT_ID', accountId: current.account.relayId }, amount: fromCents(target), itemType: anchorType };
+        }
+        const data = await client.gql.execute<{ transactionPatch: Payload }>({ operationName: 'PatchTransaction', query: PATCH_TRANSACTION_MUTATION, variables: { input } });
+        return jsonResult({ transaction: shapeTransaction(requireDidSucceed('PatchTransaction', data.transactionPatch).transaction) });
+      }
       const lineChange = args.amount !== undefined || args.categoryAccountId !== undefined || args.customerId !== undefined || args.tagIds !== undefined;
       // Line changes rebuild the stored line, so they always need the current transaction.
       const current = lineChange || args.sequence === undefined ? await readTransaction(args.businessId, args.transactionId) : null;
       const input: Record<string, unknown> = { id: args.transactionId, sequence: args.sequence ?? current?.sequence };
+      if (args.verificationStatus !== undefined) input['verificationStatus'] = args.verificationStatus;
       if (args.date !== undefined) input['date'] = args.date;
       if (args.description !== undefined) input['description'] = args.description;
       if (args.notes !== undefined) input['notes'] = args.notes;
@@ -213,6 +337,49 @@ export function registerTransactionTools(server: McpServer, client: WaveClient):
       }
       const data = await client.gql.execute<{ transactionPatch: Payload }>({ operationName: 'PatchTransaction', query: PATCH_TRANSACTION_MUTATION, variables: { input } });
       return jsonResult({ transaction: shapeTransaction(requireDidSucceed('PatchTransaction', data.transactionPatch).transaction) });
+    },
+  );
+
+  server.registerTool(
+    'wave_create_journal_entry',
+    {
+      title: 'Record a Wave journal entry',
+      description:
+        'Records a journal transaction: two or more lines on any accounts, with no bank-side line. Debits must equal credits. Use it for adjustments (e.g. a sales tax adjustment), reclassifications and opening balances. Account ids are integers from wave_list_accounts or account `relayId`s.',
+      inputSchema: {
+        businessId: z.uuid().optional(),
+        date: IsoDate,
+        description: z.string().min(1),
+        notes: z.string().optional(),
+        lines: z.array(z.object({
+          accountId: AccountRef.describe('Account for this line: an integer id, or an account `relayId`.'),
+          amount: Amount,
+          itemType: ItemType,
+          description: z.string().optional(),
+          customerId: z.number().int().positive().optional().describe('Integer `internalId` from wave_list_customers.'),
+        })).min(2),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    },
+    async (args) => {
+      const debits = args.lines.filter((l) => l.itemType === 'DEBIT').reduce((t, l) => t + cents(l.amount), 0);
+      const credits = args.lines.filter((l) => l.itemType === 'CREDIT').reduce((t, l) => t + cents(l.amount), 0);
+      if (debits !== credits || debits === 0) throw new Error(`Debits (${fromCents(debits)}) must equal credits (${fromCents(credits)}) and not be zero.`);
+      const ids = await accountRelayIds(args.businessId, args.lines.map((l) => l.accountId));
+      const lineItems = args.lines.map((l) => {
+        const item: Record<string, unknown> = {
+          category: { type: 'ACCOUNT_ID', accountId: ids.get(l.accountId) },
+          amount: fromCents(cents(l.amount)),
+          itemType: l.itemType,
+          ...customerRelay(args.businessId, l.customerId),
+        };
+        if (l.description) item['description'] = l.description;
+        return item;
+      });
+      const input: Record<string, unknown> = { businessId: client.businessGlobalId(args.businessId), date: args.date, description: args.description, lineItems };
+      if (args.notes !== undefined) input['notes'] = args.notes;
+      const data = await client.gql.execute<{ transactionCreate: Payload }>({ operationName: 'CreateTransaction', query: CREATE_TRANSACTION_MUTATION, variables: { input } });
+      return jsonResult({ transaction: shapeTransaction(requireDidSucceed('CreateTransaction', data.transactionCreate).transaction) });
     },
   );
 

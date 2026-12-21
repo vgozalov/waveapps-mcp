@@ -436,3 +436,24 @@ export const DELETE_TAGS_MUTATION = `mutation DeleteTags($input: DeleteAccountin
     didSucceed
   }
 }`;
+
+/** Adds an account to the chart of accounts. Input: businessId, subtype (e.g. EXPENSE), name, optional description. */
+export const CREATE_ACCOUNT_MUTATION = `mutation CreateAccount($input: AccountCreateInput!) {
+  accountCreate(input: $input) {
+    didSucceed
+    inputErrors {
+      message
+      path
+      code
+    }
+    account {
+      id
+      classicId
+      name
+      description
+      subtype {
+        value
+      }
+    }
+  }
+}`;

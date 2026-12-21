@@ -699,6 +699,8 @@ export interface TransactionLine {
   description: string | null;
   customer: { id: string | null; name: string | null } | null;
   tags: Array<{ id: string | null; name: string | null }>;
+  /** Sales tax carried inside this line (Wave's taxSummary), if any. */
+  tax?: { action: string | null; total: string | number | null; liabilities: Array<{ accountId: string | null; amount: string | number | null }> };
 }
 export interface TransactionSummary {
   id: string | null;
@@ -723,6 +725,15 @@ function shapeTransactionAccount(v: unknown): TransactionAccount | null {
   if (!a) return null;
   const classic = idString(a['classicId']);
   return { id: classic === null ? null : num(Number(classic)), relayId: str(a['id']), name: str(a['name']) };
+}
+
+/** Adds `tax` only when the line carries a tax action or liabilities, so untaxed lines stay as before. */
+function taxOf(line: Record<string, unknown>): { tax?: TransactionLine['tax'] } {
+  const summary = obj(line['taxSummary']);
+  const liabilities = arr(summary?.['taxLiabilities']).map((x) => ({ accountId: str(obj(x)?.['accountId']), amount: scalar(obj(x)?.['amount']) }));
+  const action = str(line['taxAction']);
+  if (!action && liabilities.length === 0) return {};
+  return { tax: { action, total: scalar(summary?.['totalTaxAmount']), liabilities } };
 }
 
 export function shapeTransaction(v: unknown): TransactionSummary {
@@ -751,6 +762,7 @@ export function shapeTransaction(v: unknown): TransactionSummary {
         description: str(line['description']),
         customer: customer ? { id: str(customer['id']), name: str(customer['name']) } : null,
         tags: arr(line['tags']).map((g) => ({ id: str(obj(g)?.['id']), name: str(obj(g)?.['name']) })),
+        ...taxOf(line),
       };
     }),
   };

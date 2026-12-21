@@ -144,11 +144,19 @@ const CALLS: Record<string, Record<string, unknown>> = {
   wave_get_transaction: { transactionId: RELAY_ID },
   // Relay account ids and an explicit sequence skip the lookups, so Wave validates the write itself.
   wave_create_transaction: {
-    date: '2026-01-01', description: 'Contract check', amount: '1.00', direction: 'deposit', accountId: RELAY_ID, categoryAccountId: RELAY_ID,
-    notes: 'Contract check', customerId: 1, tagIds: [RELAY_ID],
+    date: '2026-01-01', description: 'Contract check', amount: '1.00', direction: 'deposit', accountId: RELAY_ID, notes: 'Contract check',
+    lines: [
+      { categoryAccountId: RELAY_ID, amount: '1.10', customerId: 1, tagIds: [RELAY_ID], salesTax: { accountId: RELAY_ID, amount: '0.08' } },
+      { categoryAccountId: RELAY_ID, amount: '0.10', itemType: 'DEBIT', description: 'Contract check' },
+    ],
   },
-  wave_update_transaction: { transactionId: RELAY_ID, sequence: 1, date: '2026-01-02', description: 'Contract check', notes: 'Contract check' },
+  wave_update_transaction: { transactionId: RELAY_ID, sequence: 1, date: '2026-01-02', description: 'Contract check', notes: 'Contract check', verificationStatus: 'NOT_VERIFIED' },
   wave_delete_transaction: { transactionId: RELAY_ID, sequence: 1 },
+  wave_create_journal_entry: {
+    date: '2026-01-01', description: 'Contract check', notes: 'Contract check',
+    lines: [{ accountId: RELAY_ID, amount: '1.00', itemType: 'DEBIT', description: 'Contract check', customerId: 1 }, { accountId: RELAY_ID, amount: '1.00', itemType: 'CREDIT' }],
+  },
+  wave_create_account: { name: 'Contract check', subtype: 'EXPENSE', description: 'Contract check' },
   wave_list_tags: { page: 1, pageSize: 10 },
   wave_create_tag: { name: 'Contract check', description: 'Contract check' },
   wave_delete_tag: { tagId: RELAY_ID },
